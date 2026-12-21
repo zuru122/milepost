@@ -1,432 +1,552 @@
-import { useState, useEffect } from 'react';
+import { useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Buffer } from 'buffer';
-import { CheckCircle2, XCircle, ShieldCheck } from 'lucide-react';
-import { useContractResult } from '../hooks';
+import { Ban, Check, Search, ShieldCheck } from 'lucide-react';
+import type { Client as ProgrammeClient } from '@milepost/program';
+import type { Attestation, Schema } from '@milepost/attest';
+import { Badge, Button, CopyButton, Field, Notice, PageHead, Receipt, SampleTag, Segmented } from '../components/ui';
+import { samplesEnabled } from '../lib/samples';
+import type { ReceiptRow } from '../components/ui';
+import { useContractRead, useContractResult } from '../hooks';
+import { useKeyedRead } from '../hooks/useKeyedRead';
+import { usePageTitle } from '../hooks/usePageTitle';
 import { useSoroban } from '../context/useSoroban';
-import { AsyncView } from '../components/state/AsyncStates';
-import { Badge, Button, Card, Field } from '../components/ui';
-import { AttestationKeepalive } from '../components/keepalive/Keepalive';
+import { explain } from '../lib/errors';
+import { formatDateTime, looksLikeAddress, truncateAddress } from '../lib/format';
+import { rpcServer } from '../lib/txLookup';
+import { describeWindow } from '../lib/contractEvents';
+import {
+  attestationStatus,
+  isSearchableAddress,
+  searchAttestations,
+  type AttestationMatch,
+  type AttestationSearch,
+} from '../lib/attestationSearch';
+import { FIXTURE_ATTESTATIONS, type AttestationFixture } from '../fixtures/attestationFixtures';
+import {
+  validateVerifyClaimInput,
+  verifyClaimOnChain,
+  type VerifyClaimFieldErrors,
+  type VerifyClaimResult,
+} from '../lib/attestationVerify';
 import './AttestationLookup.css';
 
-const HEX_32_BYTES = /^(0x)?[0-9a-fA-F]{64}$/;
-const STELLAR_ADDRESS = /^G[A-Z2-7]{55}$/;
+type LookupMode = 'id' | 'claim';
+type Status = 'valid' | 'revoked' | 'expired' | 'unknown';
 
-const formatDate = (seconds: bigint) =>
-  new Date(Number(seconds) * 1000).toLocaleString();
+/** One attestation found: on the chain (by id or by address) or a tagged sample. */
+interface Found {
+  uid: string;
+  status: Status;
+  attestation: Attestation | null;
+  sample?: AttestationFixture;
+  /** For an address search: how the address relates to it, and the event's ledger. */
+  role?: AttestationMatch['role'];
+  eventLedger?: number;
+}
 
-function CheckRow({
-  pass,
-  label,
-  detail,
-}: {
-  pass: boolean;
-  label: string;
-  detail: string;
-}) {
-  return (
-    <div className="attest-check">
-      <span
-        className={`attest-check__icon ${pass ? 'attest-check__icon--pass' : 'attest-check__icon--fail'}`}
-        aria-hidden="true"
-      >
-        {pass ? <CheckCircle2 size={18} /> : <XCircle size={18} />}
-      </span>
-      <div className="attest-check__body">
-        <p className="attest-check__title">{label}</p>
-        <p className="attest-check__detail">{detail}</p>
-      </div>
-      <Badge tone={pass ? 'success' : 'danger'}>{pass ? 'Pass' : 'Fail'}</Badge>
-    </div>
-  );
+const ROLE_LABEL: Record<AttestationMatch['role'], string> = {
+  subject: 'About this address',
+  attester: 'Signed by this address',
+  both: 'Signed by and about this address',
+};
+
+const STATUS_LABEL: Record<Status, string> = {
+  valid: 'Valid',
+  revoked: 'Revoked',
+  expired: 'Expired',
+  unknown: 'Unreadable',
+};
+
+const STATUS_NOTE: Record<Status, { tone: 'ok' | 'risk' | 'warn'; text: string }> = {
+  valid: { tone: 'ok', text: 'It can unlock one tranche in a programme that trusts this signer and schema.' },
+  revoked: { tone: 'risk', text: 'The signer withdrew it. It can’t unlock anything now; a tranche it already released stays released.' },
+  expired: { tone: 'warn', text: 'Its expiry has passed, so it can’t unlock anything.' },
+  unknown: {
+    tone: 'warn',
+    text: 'The event shows it was made, but its entry couldn’t be read now. Archived entries need a keepalive before they can be read.',
+  },
+};
+
+function short(hex: string) {
+  return hex.length > 20 ? `${hex.slice(0, 10)}…${hex.slice(-6)}` : hex;
+}
+
+function StatusPill({ status }: { status: Status }) {
+  return <span className={`att-pill att-pill--${status}`}>{STATUS_LABEL[status]}</span>;
 }
 
 /**
- * Attestation lookup and verification.
+ * Whether a proof has been spent is a per-programme fact, so it is only shown
+ * once a programme is chosen.
+ */
+function SpentStatus({ programme, uid }: { programme: ProgrammeClient | null; uid: string }) {
+  const read = useContractRead<boolean>(
+    () => programme!.is_spent({ attestation: Buffer.from(uid, 'hex') }),
+    [programme, uid],
+    { enabled: programme !== null, contract: 'program' },
+  );
+  if (!programme) return <Badge tone="neutral">Select a programme to check usage</Badge>;
+  if (read.loading) return <Badge tone="neutral">Checking this programme…</Badge>;
+  if (read.error) return <Badge tone="warning">Could not check this programme</Badge>;
+  return read.data ? (
+    <Badge tone="accent">Already released a tranche here</Badge>
+  ) : (
+    <Badge tone="success">Not used in this programme</Badge>
+  );
+}
+
+/** The selected attestation: its status, what it says, and its use in the chosen programme. */
+function Detail({
+  found,
+  programme,
+  programmeId,
+}: {
+  found: Found;
+  programme: ProgrammeClient | null;
+  programmeId: string | null;
+}) {
+  const { attest } = useSoroban();
+  const a = found.attestation;
+  const schemaHex = a ? Buffer.from(a.schema).toString('hex') : null;
+  const schemaRead = useKeyedRead<Schema>(schemaHex, (uid) =>
+    attest.get_schema({ uid: Buffer.from(uid, 'hex') }).then((r) => r.result.unwrap()),
+  );
+  const note = STATUS_NOTE[found.status];
+
+  const rows: ReceiptRow[] = a
+    ? [
+        {
+          label: 'Schema',
+          value: (
+            <span className="att-detail__schema">
+              {schemaRead.status === 'ok' && <span>{schemaRead.data.definition}</span>}
+              <span className="numeric" title={schemaHex ?? ''}>
+                {short(schemaHex ?? '')}
+              </span>
+            </span>
+          ),
+          text: true,
+        },
+        { label: 'Signed by', value: <span title={a.attester}>{truncateAddress(a.attester, 6, 6)}</span> },
+        { label: 'About', value: <span title={a.subject}>{truncateAddress(a.subject, 6, 6)}</span> },
+        { label: 'Payload hash', value: short(Buffer.from(a.data_hash).toString('hex')) },
+        { label: 'Signed', value: formatDateTime(a.created_at), text: true },
+        ...(a.expires_at !== undefined && a.expires_at !== null
+          ? [{ label: 'Expires', value: formatDateTime(a.expires_at), text: true }]
+          : []),
+        ...(a.revoked_at !== undefined && a.revoked_at !== null
+          ? [{ label: 'Revoked', value: formatDateTime(a.revoked_at), text: true }]
+          : []),
+      ]
+    : found.sample
+      ? [
+          { label: 'Schema', value: found.sample.schema },
+          { label: 'Signed by', value: found.sample.attester },
+          { label: 'About', value: found.sample.subject },
+          { label: 'Signed at ledger', value: found.sample.ledger.toLocaleString('en-GB') },
+          ...Object.entries(found.sample.data).map(([k, v]) => ({ label: k, value: String(v) })),
+        ]
+      : [];
+  if (found.eventLedger !== undefined) rows.push({ label: 'Event ledger', value: found.eventLedger.toLocaleString('en-GB') });
+
+  return (
+    <section className="att-detail" aria-labelledby="att-detail-title">
+      <p className="att-detail__eyebrow">
+        Attestation {found.sample && <SampleTag />}
+      </p>
+      <h2 id="att-detail-title" className="att-detail__uid numeric">
+        <span title={found.uid}>{short(found.uid)}</span>
+        <CopyButton value={found.uid} label="Copy attestation id" />
+      </h2>
+      {found.role && <p className="att-detail__role">{ROLE_LABEL[found.role]}</p>}
+      <Notice tone={note.tone}>
+        <span>
+          <strong>{STATUS_LABEL[found.status]}.</strong> {note.text}
+        </span>
+      </Notice>
+      <div className="att-detail__usage">
+        <span>Used here?</span>
+        {/* Still checked when revoked: a proof revoked after it released must not hide that money moved. */}
+        <SpentStatus programme={programme} uid={found.uid} />
+      </div>
+      {programmeId && (
+        <p className="att-detail__fine">
+          Usage checked against <span className="numeric">{programmeId}</span>
+        </p>
+      )}
+      <Receipt rows={rows} />
+      <p className="att-detail__fine">
+        One attestation can unlock a tranche in two programmes that trust the same verifier and schema. That’s by design.
+      </p>
+    </section>
+  );
+}
+
+const EMPTY_CLAIM_FORM = { uid: '', subject: '', schema: '', attester: '' };
+
+/**
+ * `/attestations`: look up any attestation with no sign-in.
  *
- * Paste a uid to see the full attestation record and its schema, then
- * optionally provide subject, schema uid and attester to run all four checks
- * that verify() combines — each reported independently so a refusal is
- * actionable.
+ * "Look up" takes a 64-character id (read with `attest.get`) or a G…/C…
+ * address, which is searched in the attest contract's recent `Attested`
+ * events as subject or signer, each hit re-read so its status is current.
+ * Whether a proof was used is a per-programme fact, read from a programme
+ * the reader names. Sample ids stay behind the sample tag.
+ *
+ * "Check a claim" answers the narrower question: does this subject hold a
+ * valid claim under this schema from this signer.
  */
 export const AttestationLookup = () => {
-  const { attest } = useSoroban();
+  usePageTitle('Attestation lookup');
+  const { programmeAt, attest, rpcUrl } = useSoroban();
+  const [mode, setMode] = useState<LookupMode>('id');
 
-  // --- uid lookup ---
-  const [uidInput, setUidInput] = useState('');
-  const [uid, setUid] = useState<Buffer | null>(null);
-  const [uidError, setUidError] = useState<string | null>(null);
+  const [programmeInput, setProgrammeInput] = useState('');
+  const [programmeId, setProgrammeId] = useState<string | null>(null);
+  const [programmeError, setProgrammeError] = useState<string | null>(null);
+  const programme = useMemo(() => (programmeId ? programmeAt(programmeId) : null), [programmeAt, programmeId]);
 
-  // --- optional verify inputs ---
-  const [subjectInput, setSubjectInput] = useState('');
-  const [schemaInput, setSchemaInput] = useState('');
-  const [attesterInput, setAttesterInput] = useState('');
-  const [verifyTriggered, setVerifyTriggered] = useState(false);
-
-  const attestation = useContractResult(
-    () => attest.get({ uid: uid! }),
-    [attest, uid],
-    { enabled: uid !== null },
-  );
-
-  const schema = useContractResult(
-    () =>
-      attestation.data
-        ? attest.get_schema({ uid: attestation.data.schema })
-        : Promise.reject(new Error('no attestation')),
-    [attest, attestation.data],
-    { enabled: attestation.data !== null },
-  );
-
-  const handleLookup = () => {
-    const raw = uidInput.trim().replace(/^0x/i, '');
-    if (!HEX_32_BYTES.test(uidInput.trim())) {
-      setUidError('Enter a 32-byte hex UID (64 hex characters).');
+  const selectProgramme = (event: FormEvent) => {
+    event.preventDefault();
+    const value = programmeInput.trim();
+    if (value === '') {
+      setProgrammeId(null);
+      setProgrammeError(null);
       return;
     }
-    setUidError(null);
-    setUid(Buffer.from(raw, 'hex'));
-    setVerifyTriggered(false);
+    if (!looksLikeAddress(value)) {
+      setProgrammeError('Enter a valid programme contract address.');
+      return;
+    }
+    setProgrammeError(null);
+    setProgrammeId(value);
   };
 
-  // --- derived check results ---
-  // Reading the clock during render is impure — two renders would disagree.
-  // Ticking it as state matches ProgrammeDetail and keeps expiry honest
-  // without a refresh.
-  const [nowSeconds, setNowSeconds] = useState(() => BigInt(Math.floor(Date.now() / 1000)));
-  useEffect(() => {
-    const interval = window.setInterval(
-      () => setNowSeconds(BigInt(Math.floor(Date.now() / 1000))),
-      30_000,
-    );
-    return () => window.clearInterval(interval);
-  }, []);
-  const a = attestation.data;
+  const [query, setQuery] = useState('');
+  const [searched, setSearched] = useState('');
+  const [selected, setSelected] = useState<string | null>(null);
 
-  const checkLive = a
-    ? a.revoked_at === null || a.revoked_at === undefined
-    : null;
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    setSearched(query);
+    setSelected(null);
+  };
 
-  const checkNotExpired = a
-    ? a.expires_at === null || a.expires_at === undefined || a.expires_at > nowSeconds
-    : null;
+  const pick = (uid: string) => {
+    setMode('id');
+    setQuery(uid);
+    setSearched(uid);
+    setSelected(null);
+  };
 
-  const verifySubject = subjectInput.trim();
-  const verifySchema = schemaInput.trim().replace(/^0x/i, '');
-  const verifyAttester = attesterInput.trim();
+  const trimmed = searched.trim();
+  const cleanHex = trimmed.toLowerCase();
+  const isHex64 = /^[0-9a-f]{64}$/.test(cleanHex);
+  const isAddress = isSearchableAddress(trimmed);
+  const searchedYet = trimmed.length > 0;
+  const [nowSeconds] = useState(() => Math.floor(Date.now() / 1000));
 
-  const canVerify =
-    STELLAR_ADDRESS.test(verifySubject) &&
-    HEX_32_BYTES.test(schemaInput.trim()) &&
-    STELLAR_ADDRESS.test(verifyAttester);
+  const chainRead = useContractResult<Attestation>(() => attest.get({ uid: Buffer.from(cleanHex, 'hex') }), [attest, cleanHex], {
+    enabled: isHex64,
+  });
+  const chainLoading = isHex64 && chainRead.loading;
+  const chainNotFound = isHex64 && !chainRead.loading && Boolean(chainRead.error);
 
-  const checkSubject = verifyTriggered && a ? a.subject === verifySubject : null;
-  const checkSchema =
-    verifyTriggered && a
-      ? a.schema.toString('hex') === verifySchema
-      : null;
-  const checkAttester =
-    verifyTriggered && a ? a.attester === verifyAttester : null;
+  const addressRead = useContractRead<AttestationSearch>(
+    async () => ({ result: await searchAttestations(rpcServer(rpcUrl), attest, trimmed) }),
+    [attest, rpcUrl, trimmed],
+    { enabled: isAddress, contract: 'attest' },
+  );
+  // A new search keeps the previous result until it lands, so only one for the address on screen counts.
+  const addressSearch = isAddress && addressRead.data?.address === trimmed ? addressRead.data : null;
+  const addressError = isAddress && !addressSearch && addressRead.error ? explain(addressRead.error, 'attest').message : null;
+  const addressLoading = isAddress && !addressSearch && !addressError;
+
+  const samples =
+    samplesEnabled() && searchedYet && !isHex64 && !isAddress
+      ? FIXTURE_ATTESTATIONS.filter(
+          (a) =>
+            a.uid.toLowerCase() === cleanHex || a.subject.toLowerCase() === cleanHex || a.attester.toLowerCase() === cleanHex,
+        )
+      : [];
+
+  const results: Found[] = isHex64
+    ? chainRead.data && !chainRead.error
+      ? [
+          {
+            uid: cleanHex,
+            attestation: chainRead.data,
+            status: attestationStatus(chainRead.data, nowSeconds),
+          },
+        ]
+      : []
+    : addressSearch
+      ? addressSearch.matches.map((m) => ({
+          uid: m.uid,
+          attestation: m.attestation,
+          status: m.attestation ? attestationStatus(m.attestation, nowSeconds) : 'unknown',
+          role: m.role,
+          eventLedger: m.ledger,
+        }))
+      : samples.map((s) => ({ uid: s.uid, attestation: null, sample: s, status: s.revoked ? 'revoked' : 'valid' }));
+  const current = results.find((r) => r.uid === selected) ?? results[0] ?? null;
+
+  // --- Check a claim ---------------------------------------------------------
+  const [claimForm, setClaimForm] = useState(EMPTY_CLAIM_FORM);
+  const [claimErrors, setClaimErrors] = useState<VerifyClaimFieldErrors>({});
+  const [claimResult, setClaimResult] = useState<VerifyClaimResult | null>(null);
+  const [claimChecking, setClaimChecking] = useState(false);
+  const [claimError, setClaimError] = useState<string | null>(null);
+  const updateClaimField = (field: keyof typeof EMPTY_CLAIM_FORM) => (event: ChangeEvent<HTMLInputElement>) => {
+    setClaimForm((prev) => ({ ...prev, [field]: event.target.value }));
+  };
+  const handleClaimSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const errors = validateVerifyClaimInput(claimForm);
+    setClaimErrors(errors);
+    setClaimResult(null);
+    setClaimError(null);
+    if (Object.keys(errors).length > 0) return;
+    setClaimChecking(true);
+    try {
+      setClaimResult(await verifyClaimOnChain(attest, claimForm));
+    } catch (caught) {
+      setClaimError(explain(caught, 'attest').message);
+    } finally {
+      setClaimChecking(false);
+    }
+  };
 
   return (
     <div className="attest-lookup">
-      <header className="attest-lookup__header">
-        <h1>Attestation Lookup</h1>
-        <p className="typo-text text-muted">
-          Look up an attestation by UID, see its schema, and verify each of the
-          four checks separately — validity, expiry, subject, schema, and
-          attester. A refusal that tells you which check failed tells you what
-          to fix.
-        </p>
-      </header>
+      <PageHead eyebrow="Verify" title="Attestation lookup">
+        <p>Check any attestation: who signed it, about whom, and whether it’s still valid. No sign-in needed.</p>
+      </PageHead>
 
-      <Card title="Look up by UID">
-        <div className="attest-search">
-          <Field
-            label="Attestation UID"
-            placeholder="32-byte hex (64 characters)"
-            value={uidInput}
-            onChange={(e) => {
-              setUidInput(e.target.value);
-              setUidError(null);
-            }}
-            error={uidError ?? undefined}
-          />
-          <div className="attest-search__actions">
-            <Button onClick={handleLookup} disabled={!uidInput.trim()}>
-              Look up
-            </Button>
+      <Segmented
+        label="Lookup mode"
+        value={mode}
+        onChange={setMode}
+        options={[
+          { value: 'id', label: 'Find an attestation' },
+          { value: 'claim', label: 'Check a claim' },
+        ]}
+      />
+
+      {mode === 'id' && (
+        <>
+          <div className="attest-lookup__panel">
+            <form role="search" onSubmit={handleSubmit} className="attest-lookup__row">
+              <Field
+                label="Attestation id or address"
+                hint="A 64-character id, or the address of a recipient or verifier."
+                placeholder="Attestation id, recipient or verifier"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <Button type="submit" icon={<Search size={18} aria-hidden="true" />}>
+                Look up
+              </Button>
+            </form>
+            <form onSubmit={selectProgramme} className="attest-lookup__row">
+              <Field
+                label="Programme (to check whether a proof was used)"
+                placeholder="C…"
+                value={programmeInput}
+                onChange={(event) => {
+                  setProgrammeInput(event.target.value);
+                  setProgrammeError(null);
+                }}
+                error={programmeError}
+                hint="Use is per programme, so it isn’t guessed until you name one."
+                autoComplete="off"
+                spellCheck={false}
+              />
+              <Button type="submit" variant="secondary">
+                Use programme
+              </Button>
+              {programmeId && (
+                <Button
+                  variant="ghost"
+                  onClick={() => {
+                    setProgrammeId(null);
+                    setProgrammeInput('');
+                  }}
+                >
+                  Clear
+                </Button>
+              )}
+            </form>
+            {samplesEnabled() && (
+              <div className="attest-lookup__samples">
+                <SampleTag />
+                <span>Sample ids:</span>
+                {FIXTURE_ATTESTATIONS.map((a) => (
+                  <button key={a.uid} type="button" className="attest-lookup__sample numeric" onClick={() => pick(a.uid)}>
+                    {a.uid}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div aria-live="polite" className="attest-lookup__status">
+            {chainLoading && <p role="status">Reading the attestation from the chain…</p>}
+            {addressLoading && <p role="status">Searching recent attestations for this address…</p>}
+          </div>
+
+          {(chainNotFound || (searchedYet && !isHex64 && !isAddress && samples.length === 0)) && (
+            <Notice tone="warn" role="alert">
+              <span>
+                <strong>Nothing found for “{trimmed}”</strong>. Check the id. Attestations are read on the chain; archived
+                ones need a keepalive before they can be read.
+              </span>
+            </Notice>
+          )}
+
+          {addressError && (
+            <Notice tone="risk" role="alert">
+              <span>
+                <strong>Could not search attestations</strong>. {addressError}
+              </span>
+              <Button size="sm" variant="secondary" onClick={addressRead.refetch}>
+                Try again
+              </Button>
+            </Notice>
+          )}
+
+          {addressSearch && (
+            <p className="attest-lookup__window" role="note">
+              {addressSearch.matches.length === 0
+                ? 'No attestations name this address as recipient or verifier'
+                : `${addressSearch.matches.length} attestation${addressSearch.matches.length === 1 ? '' : 's'} name this address`}{' '}
+              in ledgers{' '}
+              <span className="numeric">
+                {addressSearch.window.fromLedger.toLocaleString()}–{addressSearch.window.toLedger.toLocaleString()}
+              </span>{' '}
+              ({describeWindow(addressSearch.window)}, the network’s event history). Older attestations are not listed
+              here; look them up by id.
+              {addressSearch.truncated && ' This contract was busy, so only the oldest part of that window was searched.'}
+            </p>
+          )}
+
+          {results.length > 0 && current && (
+            <div className="attest-lookup__results">
+              <section aria-label="Results">
+                <p className="attest-lookup__count">
+                  {results.length} result{results.length === 1 ? '' : 's'}
+                  {!current.sample && ' · read on the chain just now'}
+                </p>
+                <ul className="att-list">
+                  {results.map((r) => (
+                    <li key={r.uid}>
+                      <button
+                        type="button"
+                        className="att-item"
+                        aria-current={r.uid === current.uid ? 'true' : undefined}
+                        onClick={() => setSelected(r.uid)}
+                      >
+                        <span className="att-item__icon" aria-hidden="true">
+                          {r.status === 'revoked' ? <Ban size={18} /> : r.status === 'valid' ? <ShieldCheck size={18} /> : <Check size={18} />}
+                        </span>
+                        <span className="att-item__text">
+                          <b className="numeric">{short(r.uid)}</b>
+                          <span>
+                            {r.attestation ? (
+                              <>
+                                About <span className="numeric">{truncateAddress(r.attestation.subject)}</span> · signed by{' '}
+                                <span className="numeric">{truncateAddress(r.attestation.attester)}</span>
+                              </>
+                            ) : r.sample ? (
+                              <>
+                                About <span className="numeric">{truncateAddress(r.sample.subject)}</span> · sample
+                              </>
+                            ) : (
+                              'Entry not readable now'
+                            )}
+                          </span>
+                        </span>
+                        <StatusPill status={r.status} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </section>
+              <Detail key={current.uid} found={current} programme={programme} programmeId={programmeId} />
+            </div>
+          )}
+        </>
+      )}
+
+      {mode === 'claim' && (
+        <div className="attest-lookup__claim">
+          <div className="attest-lookup__panel">
+            <p className="attest-lookup__intro">
+              Finding an attestation shows what it says. This answers a narrower question: does <em>this</em> recipient
+              hold a valid claim under <em>this</em> schema from <em>this</em> signer? An attestation can be valid and still
+              be the wrong one, so anything of value should be gated on this check, not on existence.
+            </p>
+            <form onSubmit={(e) => void handleClaimSubmit(e)} className="attest-lookup__claim-form" noValidate>
+              <Field
+                label="Attestation uid (hex)"
+                placeholder="64 hex characters"
+                value={claimForm.uid}
+                onChange={updateClaimField('uid')}
+                error={claimErrors.uid}
+                spellCheck={false}
+              />
+              <Field
+                label="Schema uid (hex)"
+                placeholder="64 hex characters"
+                value={claimForm.schema}
+                onChange={updateClaimField('schema')}
+                error={claimErrors.schema}
+                spellCheck={false}
+              />
+              <Field
+                label="Subject address"
+                placeholder="G…"
+                value={claimForm.subject}
+                onChange={updateClaimField('subject')}
+                error={claimErrors.subject}
+                spellCheck={false}
+              />
+              <Field
+                label="Attester address"
+                placeholder="G…"
+                value={claimForm.attester}
+                onChange={updateClaimField('attester')}
+                error={claimErrors.attester}
+                spellCheck={false}
+              />
+              <div>
+                <Button type="submit" loading={claimChecking} loadingLabel="Checking…">
+                  Check claim
+                </Button>
+              </div>
+            </form>
+          </div>
+
+          <div aria-live="polite">
+            {claimError && !claimChecking && (
+              <Notice tone="risk" role="alert">
+                <span>{claimError}</span>
+              </Notice>
+            )}
+            {claimResult && !claimChecking && (
+              <Notice tone={claimResult.valid ? 'ok' : 'risk'}>
+                <span>
+                  <strong>{claimResult.valid ? 'Yes.' : 'No.'}</strong>{' '}
+                  {claimResult.valid
+                    ? 'This subject holds a valid claim under this schema from this attester.'
+                    : claimResult.reason}
+                </span>
+              </Notice>
+            )}
           </div>
         </div>
-      </Card>
-
-      {uid !== null && (
-        <AsyncView
-          {...attestation}
-          onRetry={attestation.refetch}
-          contract="attest"
-          empty={{ title: 'Attestation not found', description: 'No attestation exists for this UID.' }}
-        >
-          {(a) => {
-            const isRevoked =
-              a.revoked_at !== null && a.revoked_at !== undefined;
-            const isExpired =
-              !isRevoked &&
-              a.expires_at !== null &&
-              a.expires_at !== undefined &&
-              a.expires_at <= nowSeconds;
-
-            return (
-              <>
-                <Card
-                  title="Attestation"
-                  aside={
-                    isRevoked ? (
-                      <Badge tone="danger">Revoked</Badge>
-                    ) : isExpired ? (
-                      <Badge tone="neutral">Expired</Badge>
-                    ) : (
-                      <Badge tone="success">Live</Badge>
-                    )
-                  }
-                >
-                  <div className="attest-detail-grid">
-                    <div className="attest-field">
-                      <span className="attest-field__label">UID</span>
-                      <span className="attest-field__value attest-field__value--mono">
-                        {a.uid.toString('hex')}
-                      </span>
-                    </div>
-                    <div className="attest-field">
-                      <span className="attest-field__label">Attester</span>
-                      <span className="attest-field__value attest-field__value--mono">
-                        {a.attester}
-                      </span>
-                    </div>
-                    <div className="attest-field">
-                      <span className="attest-field__label">Subject</span>
-                      <span className="attest-field__value attest-field__value--mono">
-                        {a.subject}
-                      </span>
-                    </div>
-                    <div className="attest-field">
-                      <span className="attest-field__label">Schema UID</span>
-                      <span className="attest-field__value attest-field__value--mono">
-                        {a.schema.toString('hex')}
-                      </span>
-                    </div>
-                    <div className="attest-field">
-                      <span className="attest-field__label">Data hash</span>
-                      <span className="attest-field__value attest-field__value--mono">
-                        {a.data_hash.toString('hex')}
-                      </span>
-                    </div>
-                    <div className="attest-field">
-                      <span className="attest-field__label">Created</span>
-                      <span className="attest-field__value">
-                        {formatDate(a.created_at)}
-                      </span>
-                    </div>
-                    <div className="attest-field">
-                      <span className="attest-field__label">Expires</span>
-                      <span className="attest-field__value">
-                        {a.expires_at !== null && a.expires_at !== undefined
-                          ? formatDate(a.expires_at)
-                          : 'Never'}
-                      </span>
-                    </div>
-                    <div className="attest-field">
-                      <span className="attest-field__label">Revoked at</span>
-                      <span className="attest-field__value">
-                        {a.revoked_at !== null && a.revoked_at !== undefined
-                          ? formatDate(a.revoked_at)
-                          : '—'}
-                      </span>
-                    </div>
-                  </div>
-                </Card>
-
-                <AsyncView
-                  {...schema}
-                  onRetry={schema.refetch}
-                  contract="attest"
-                  empty={{ title: 'Schema not found', description: 'The schema this attestation was made under could not be resolved.' }}
-                >
-                  {(s) => (
-                    <Card title="Schema">
-                      <div className="attest-detail-grid">
-                        <div className="attest-field">
-                          <span className="attest-field__label">UID</span>
-                          <span className="attest-field__value attest-field__value--mono">
-                            {s.uid.toString('hex')}
-                          </span>
-                        </div>
-                        <div className="attest-field">
-                          <span className="attest-field__label">Authority</span>
-                          <span className="attest-field__value attest-field__value--mono">
-                            {s.authority}
-                          </span>
-                        </div>
-                        <div className="attest-field">
-                          <span className="attest-field__label">Revocable</span>
-                          <span className="attest-field__value">
-                            {s.revocable ? 'Yes' : 'No'}
-                          </span>
-                        </div>
-                        <div className="attest-field">
-                          <span className="attest-field__label">Restricted</span>
-                          <span className="attest-field__value">
-                            {s.restricted ? 'Yes — only authority may attest' : 'No — open to any attester'}
-                          </span>
-                        </div>
-                      </div>
-                      {s.definition && (
-                        <div className="attest-schema-def">
-                          <h3>Definition</h3>
-                          <p className="attest-schema-def__text">{s.definition}</p>
-                        </div>
-                      )}
-                    </Card>
-                  )}
-                </AsyncView>
-
-                <Card title="Validity checks">
-                  <p className="attest-verify-intro">
-                    These are the four checks <code>verify(uid, subject, schema,
-                    attester)</code> combines. Each is reported separately because
-                    "invalid" alone does not say what to fix.
-                  </p>
-
-                  <div className="attest-checks">
-                    <CheckRow
-                      pass={checkLive === true}
-                      label="Not revoked"
-                      detail={
-                        isRevoked
-                          ? `Revoked at ${formatDate(a.revoked_at!)}`
-                          : 'No revocation on record.'
-                      }
-                    />
-                    <CheckRow
-                      pass={checkNotExpired === true}
-                      label="Not expired"
-                      detail={
-                        isExpired
-                          ? `Expired at ${formatDate(a.expires_at!)}`
-                          : a.expires_at !== null && a.expires_at !== undefined
-                          ? `Expires ${formatDate(a.expires_at)}`
-                          : 'No expiry set — does not expire on its own.'
-                      }
-                    />
-                  </div>
-
-                  <div className="attest-verify-grid" style={{ marginTop: 'var(--space-5)' }}>
-                    <p className="attest-verify-intro" style={{ marginBottom: 0 }}>
-                      To check the remaining two conditions — that this attestation
-                      is about the right subject, under the right schema, from the
-                      right attester — provide the expected values and run the check.
-                    </p>
-                    <Field
-                      label="Expected subject (Stellar address)"
-                      placeholder="G..."
-                      value={subjectInput}
-                      onChange={(e) => {
-                        setSubjectInput(e.target.value);
-                        setVerifyTriggered(false);
-                      }}
-                      hint="The recipient this attestation should be about."
-                    />
-                    <Field
-                      label="Expected schema UID"
-                      placeholder="32-byte hex (64 characters)"
-                      value={schemaInput}
-                      onChange={(e) => {
-                        setSchemaInput(e.target.value);
-                        setVerifyTriggered(false);
-                      }}
-                      hint="The claim template this attestation must be under."
-                    />
-                    <Field
-                      label="Expected attester (Stellar address)"
-                      placeholder="G..."
-                      value={attesterInput}
-                      onChange={(e) => {
-                        setAttesterInput(e.target.value);
-                        setVerifyTriggered(false);
-                      }}
-                      hint="The verifier who must have signed this attestation."
-                    />
-                    <div>
-                      <Button
-                        icon={<ShieldCheck size={16} />}
-                        onClick={() => setVerifyTriggered(true)}
-                        disabled={!canVerify}
-                      >
-                        Check subject, schema &amp; attester
-                      </Button>
-                    </div>
-                  </div>
-
-                  {verifyTriggered && (
-                    <div className="attest-checks" style={{ marginTop: 'var(--space-4)' }}>
-                      <CheckRow
-                        pass={checkSubject === true}
-                        label="Correct subject"
-                        detail={
-                          checkSubject
-                            ? `Subject matches: ${a.subject}`
-                            : `Expected ${verifySubject}, got ${a.subject}`
-                        }
-                      />
-                      <CheckRow
-                        pass={checkSchema === true}
-                        label="Correct schema"
-                        detail={
-                          checkSchema
-                            ? `Schema matches: ${a.schema.toString('hex')}`
-                            : `Expected ${verifySchema}, got ${a.schema.toString('hex')}`
-                        }
-                      />
-                      <CheckRow
-                        pass={checkAttester === true}
-                        label="Correct attester"
-                        detail={
-                          checkAttester
-                            ? `Attester matches: ${a.attester}`
-                            : `Expected ${verifyAttester}, got ${a.attester}`
-                        }
-                      />
-
-                      <div
-                        style={{
-                          marginTop: 'var(--space-3)',
-                          padding: 'var(--space-3) var(--space-4)',
-                          borderRadius: 'var(--radius-md)',
-                          background:
-                            checkSubject && checkSchema && checkAttester && checkLive && checkNotExpired
-                              ? 'rgba(34,197,94,0.08)'
-                              : 'rgba(239,68,68,0.08)',
-                          border: `1px solid ${checkSubject && checkSchema && checkAttester && checkLive && checkNotExpired ? 'var(--color-success, #22c55e)' : 'var(--color-error, #ef4444)'}`,
-                        }}
-                      >
-                        <p style={{ margin: 0, fontWeight: 600 }}>
-                          {checkSubject &&
-                          checkSchema &&
-                          checkAttester &&
-                          checkLive &&
-                          checkNotExpired
-                            ? 'verify() would return true — all four conditions pass.'
-                            : 'verify() would return false — one or more conditions fail.'}
-                        </p>
-                      </div>
-                    </div>
-                  )}
-                </Card>
-
-                <AttestationKeepalive uid={a.uid} createdAt={a.created_at} />
-              </>
-            );
-          }}
-        </AsyncView>
       )}
     </div>
   );

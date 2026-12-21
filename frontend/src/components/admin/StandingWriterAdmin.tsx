@@ -1,313 +1,181 @@
-import { useState, type FormEvent } from "react";
-import { Client, networks } from "@milepost/record";
-import { useWallet } from "../../context/useWallet";
-import { useContractRead, useContractResult } from "../../hooks/useContractRead";
-import { useTransaction } from "../../hooks/useTransaction";
-import { looksLikeAddress, truncateAddress } from "../../lib/format";
-import { TransactionOutcome } from "../state/AsyncStates";
-import { Badge, Button, Card, Field } from "../ui";
+import { useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
+import { useSoroban } from '../../context/useSoroban';
+import { useWallet } from '../../context/useWallet';
+import { useContractRead, useContractResult } from '../../hooks/useContractRead';
+import { useTransaction } from '../../hooks/useTransaction';
+import { looksLikeAddress } from '../../lib/format';
+import { AddressChip, Badge, Button, Field, Notice } from '../ui';
+import { Loading } from '../state/AsyncStates';
+import { TxSheet } from '../state/TxSheet';
+import './StandingWriterAdmin.css';
 
-const recordClient = new Client({
-  ...networks.testnet,
-  rpcUrl: "https://soroban-testnet.stellar.org",
-});
-
+/**
+ * Which contracts may write standing.
+ *
+ * `record.add_writer` / `remove_writer` need the record's admin. On this
+ * deployment that admin is the registry contract, which makes every programme
+ * it deploys a writer, so no person adds or removes one, and the page says so.
+ * Anyone can check whether a contract is a writer. The add and remove controls
+ * only appear if the record's admin is a wallet and that wallet is signed in.
+ */
 export function StandingWriterAdmin() {
+  const { record, registry } = useSoroban();
   const wallet = useWallet();
-  const [writerInput, setWriterInput] = useState<string>("");
-  const [writerToCheck, setWriterToCheck] = useState<string>("");
-  const [validationError, setValidationError] = useState<string | null>(null);
 
-  const adminReq = useContractResult(() => recordClient.get_admin(), [], {
-    contract: "record",
-  });
+  const [writerInput, setWriterInput] = useState('');
+  const [writerToCheck, setWriterToCheck] = useState('');
+  const [inputError, setInputError] = useState<string | null>(null);
+  const [action, setAction] = useState<{ kind: 'add' | 'remove'; writer: string } | null>(null);
 
-  const writerStatusReq = useContractRead(
-    () => {
-      if (!writerToCheck || !looksLikeAddress(writerToCheck)) {
-        return Promise.resolve({ result: false });
-      }
-      return recordClient.is_writer({ addr: writerToCheck });
-    },
-    [writerToCheck],
-    { contract: "record" },
+  const adminRead = useContractResult(() => record.get_admin(), [record], { contract: 'record' });
+  const admin = adminRead.data;
+  const adminIsRegistry = Boolean(admin && registry?.options?.contractId && admin === registry.options.contractId);
+  const isAdmin = Boolean(wallet.address && admin && wallet.address.toLowerCase() === admin.toLowerCase());
+
+  const statusRead = useContractRead(
+    () => (writerToCheck && looksLikeAddress(writerToCheck) ? record.is_writer({ addr: writerToCheck }) : Promise.resolve({ result: false })),
+    [record, writerToCheck],
+    { contract: 'record' },
   );
 
-  const admin = adminReq.data;
-  const isAdmin = Boolean(
-    wallet.address &&
-    admin &&
-    wallet.address.toLowerCase() === admin.toLowerCase(),
-  );
+  const tx = useTransaction({ contract: 'record', onSuccess: () => statusRead.refetch() });
 
-  const addTx = useTransaction({
-    contract: "record",
-    onSuccess: () => writerStatusReq.refetch(),
-  });
-  const removeTx = useTransaction({
-    contract: "record",
-    onSuccess: () => writerStatusReq.refetch(),
-  });
-
-  const handleAddWriter = async (e: FormEvent) => {
-    e.preventDefault();
-    setValidationError(null);
-
+  const run = async (kind: 'add' | 'remove', e?: FormEvent) => {
+    e?.preventDefault();
+    setInputError(null);
     if (!looksLikeAddress(writerInput)) {
-      setValidationError("Enter a valid writer contract address.");
+      setInputError('Enter a valid contract address.');
       return;
     }
-
-    await addTx.send(async () => {
-      return recordClient.add_writer({ writer: writerInput });
-    });
-
-    if (!addTx.error) {
-      setWriterInput("");
-      setWriterToCheck(writerInput);
-    }
-  };
-
-  const handleRemoveWriter = async (e: FormEvent) => {
-    e.preventDefault();
-    setValidationError(null);
-
-    if (!looksLikeAddress(writerInput)) {
-      setValidationError("Enter a valid writer contract address.");
-      return;
-    }
-
-    await removeTx.send(async () => {
-      return recordClient.remove_writer({ writer: writerInput });
-    });
-
-    if (!removeTx.error) {
-      setWriterInput("");
-      setWriterToCheck(writerInput);
+    const target = writerInput;
+    setAction({ kind, writer: target });
+    const result = await tx.send(() =>
+      kind === 'add' ? record.add_writer({ writer: target }) : record.remove_writer({ writer: target }),
+    );
+    if (result !== null) {
+      setWriterInput('');
+      setWriterToCheck(target);
     }
   };
 
   return (
-    <Card>
-      <div style={{ padding: "1.5rem" }}>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "start",
-            marginBottom: "1rem",
-          }}
-        >
-          <div>
-            <h2
-              style={{
-                fontSize: "1.25rem",
-                fontWeight: 600,
-                marginBottom: "0.5rem",
-              }}
-            >
-              Standing Writer Administration
-            </h2>
-            <p
-              style={{
-                fontSize: "0.875rem",
-                color: "var(--color-muted)",
-                margin: 0,
-              }}
-            >
-              Manage which contracts may write recipient standing
-            </p>
+    <div className="standing-writers">
+      <div className="standing-writers__grid">
+        <section className="standing-writers__panel" aria-labelledby="writers-how">
+          <div className="standing-writers__head">
+            <h2 id="writers-how">How a contract becomes a writer</h2>
+            {admin && <Badge tone={isAdmin ? 'accent' : 'neutral'}>{isAdmin ? 'Record admin' : 'Read-only'}</Badge>}
           </div>
-          <Badge tone={isAdmin ? "accent" : "neutral"}>
-            {isAdmin ? "Admin" : "Read-Only"}
-          </Badge>
-        </div>
-
-        <div
-          style={{
-            padding: "1rem",
-            backgroundColor: "var(--color-warning-bg, #fff3cd)",
-            border: "1px solid var(--color-warning, #ffc107)",
-            borderRadius: "var(--radius-md)",
-            marginBottom: "1.5rem",
-          }}
-        >
-          <p style={{ margin: 0, fontSize: "0.875rem", fontWeight: 500 }}>
-            <strong>Critical Permission:</strong> Writer contracts can credit
-            standing for any recipient. Granting write access allows a contract
-            to create track records that other funders will trust when
-            underwriting future applications. Only authorize contracts you
-            control or fully trust.
+          {adminRead.loading && !admin ? (
+            <Loading label="Loading record admin" rows={1} />
+          ) : (
+            admin && (
+              <p className="standing-writers__admin">
+                Record admin <AddressChip address={admin} copyLabel="Copy record admin address" />
+                {adminIsRegistry && <span className="standing-writers__tag">the registry</span>}
+              </p>
+            )
+          )}
+          <p className="standing-writers__text">
+            {adminIsRegistry
+              ? 'The registry is the record’s admin, so it makes every programme it deploys a writer. That is the whole trust chain: a programme can credit standing because the registry deployed it, never by asking. No person adds or removes writers on this deployment.'
+              : 'Only the record admin can add or remove writers. A writer can credit standing for any recipient, and other funders rely on that record.'}
           </p>
-        </div>
-
-        {!isAdmin && wallet.address && (
-          <div
-            style={{
-              padding: "1rem",
-              backgroundColor: "var(--color-surface)",
-              borderRadius: "var(--radius-md)",
-              marginBottom: "1.5rem",
-            }}
-          >
-            <p style={{ margin: 0, fontSize: "0.875rem" }}>
-              You are viewing in <strong>read-only</strong> mode. Connected
-              wallet ({truncateAddress(wallet.address)}) is not the record admin
-              ({admin ? truncateAddress(admin) : "loading..."}).
+          {!isAdmin && wallet.address && admin && !adminIsRegistry && (
+            <p className="standing-writers__text" role="note">
+              You are viewing in read-only mode: the connected wallet is not the record admin.
             </p>
-          </div>
-        )}
+          )}
+          <Link to="/recipients/standing" className="standing-writers__link">
+            Look up a recipient’s standing →
+          </Link>
+        </section>
 
-        {admin && (
-          <div style={{ marginBottom: "1.5rem" }}>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "auto 1fr",
-                gap: "0.5rem 1rem",
-                padding: "1rem",
-                backgroundColor: "var(--color-surface)",
-                borderRadius: "var(--radius-md)",
-              }}
-            >
-              <span style={{ fontWeight: 500 }}>Record Admin:</span>
-              <span className="mono" title={admin}>
-                {truncateAddress(admin)}
-              </span>
-            </div>
-          </div>
-        )}
-
-        <div style={{ marginBottom: "1.5rem" }}>
-          <h3
-            style={{
-              fontSize: "1rem",
-              fontWeight: 600,
-              marginBottom: "0.75rem",
-            }}
-          >
-            Check Writer Status
-          </h3>
+        <section className="standing-writers__panel standing-writers__panel--sunk" aria-labelledby="writers-check">
+          <h2 id="writers-check">Check a contract</h2>
           <Field
-            label="Contract Address"
-            hint="Enter a contract address to check its writer status"
-          >
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              <input
-                type="text"
-                className="input-text"
-                value={writerToCheck}
-                onChange={(e) => setWriterToCheck(e.target.value.trim())}
-                placeholder="C..."
-                style={{ flex: 1 }}
-              />
-              {writerToCheck && looksLikeAddress(writerToCheck) && (
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    paddingLeft: "0.5rem",
-                  }}
-                >
-                  {writerStatusReq.loading ? (
-                    <Badge tone="neutral">Checking...</Badge>
-                  ) : (
-                    <Badge tone={writerStatusReq.data ? "success" : "neutral"}>
-                      {writerStatusReq.data
-                        ? "Authorized Writer"
-                        : "Not a Writer"}
-                    </Badge>
-                  )}
-                </div>
-              )}
-            </div>
-          </Field>
-        </div>
-
-        {validationError && (
-          <div
-            style={{
-              padding: "0.75rem",
-              backgroundColor: "var(--color-error-bg, #f8d7da)",
-              border: "1px solid var(--color-error, #dc3545)",
-              borderRadius: "var(--radius-md)",
-              marginBottom: "1rem",
-            }}
-          >
-            {validationError}
-          </div>
-        )}
-
-        {isAdmin && (
-          <div>
-            <h3
-              style={{
-                fontSize: "1rem",
-                fontWeight: 600,
-                marginBottom: "0.75rem",
-              }}
-            >
-              Admin Controls
-            </h3>
-
-            <form onSubmit={handleAddWriter} style={{ marginBottom: "1rem" }}>
-              <Field
-                label="Add Writer"
-                hint="Grant standing write permission to a contract"
-              >
-                <div style={{ display: "flex", gap: "0.5rem" }}>
-                  <input
-                    type="text"
-                    className="input-text"
-                    value={writerInput}
-                    onChange={(e) => setWriterInput(e.target.value.trim())}
-                    placeholder="C..."
-                    style={{ flex: 1 }}
-                  />
-                  <Button type="submit" loading={addTx.busy}>
-                    Add Writer
-                  </Button>
-                </div>
-              </Field>
-              <TransactionOutcome
-                phase={addTx.phase}
-                error={addTx.error}
-                successTitle="Writer added"
-              />
-            </form>
-
-            <form onSubmit={handleRemoveWriter}>
-              <Field
-                label="Remove Writer"
-                hint="Revoke standing write permission from a contract"
-              >
-                <div style={{ display: "flex", gap: "0.5rem" }}>
-                  <input
-                    type="text"
-                    className="input-text"
-                    value={writerInput}
-                    onChange={(e) => setWriterInput(e.target.value.trim())}
-                    placeholder="C..."
-                    style={{ flex: 1 }}
-                  />
-                  <Button
-                    type="submit"
-                    loading={removeTx.busy}
-                    variant="danger"
-                  >
-                    Remove Writer
-                  </Button>
-                </div>
-              </Field>
-              <TransactionOutcome
-                phase={removeTx.phase}
-                error={removeTx.error}
-                successTitle="Writer removed"
-              />
-            </form>
-          </div>
-        )}
+            label="Check writer status"
+            hint="Is this contract allowed to credit standing?"
+            value={writerToCheck}
+            onChange={(e) => setWriterToCheck(e.target.value.trim())}
+            placeholder="C…"
+            autoComplete="off"
+            spellCheck={false}
+          />
+          {writerToCheck && looksLikeAddress(writerToCheck) && (
+            <p className="standing-writers__result" role="status">
+              <Badge tone={statusRead.loading ? 'neutral' : statusRead.data ? 'success' : 'neutral'}>
+                {statusRead.loading ? 'Checking…' : statusRead.data ? 'Authorized writer' : 'Not a writer'}
+              </Badge>
+            </p>
+          )}
+        </section>
       </div>
-    </Card>
+
+      {isAdmin && (
+        <section className="standing-writers__panel" aria-labelledby="writers-admin">
+          <h2 id="writers-admin">Admin controls</h2>
+          <Notice tone="risk" role="note">
+            <span>
+              <strong>Critical permission.</strong> A writer can credit standing for any recipient. Only authorise a
+              contract you control or fully trust. Removing one leaves the standing it already credited in place.
+            </span>
+          </Notice>
+          {inputError && (
+            <p className="standing-writers__error" role="alert">
+              {inputError}
+            </p>
+          )}
+          <div className="standing-writers__forms">
+            <form onSubmit={(e) => void run('add', e)} className="standing-writers__form">
+              <Field
+                label="Add writer"
+                hint="Grant standing-write permission to a contract."
+                value={writerInput}
+                onChange={(e) => setWriterInput(e.target.value.trim())}
+                placeholder="C…"
+                spellCheck={false}
+              />
+              <Button type="submit" disabled={tx.busy}>
+                Add writer
+              </Button>
+            </form>
+            <form onSubmit={(e) => void run('remove', e)} className="standing-writers__form">
+              <Field
+                label="Remove writer"
+                hint="Revoke standing-write permission from a contract."
+                value={writerInput}
+                onChange={(e) => setWriterInput(e.target.value.trim())}
+                placeholder="C…"
+                spellCheck={false}
+              />
+              <Button type="submit" variant="danger" disabled={tx.busy}>
+                Remove writer
+              </Button>
+            </form>
+          </div>
+        </section>
+      )}
+
+      <TxSheet
+        open={action !== null}
+        onClose={() => {
+          setAction(null);
+          tx.reset();
+        }}
+        tx={tx}
+        eyebrow="Standing writers"
+        pendingTitle={action?.kind === 'remove' ? 'Removing the writer' : 'Adding the writer'}
+        doneTitle={action?.kind === 'remove' ? 'Writer removed' : 'Writer added'}
+        doneText={
+          action?.kind === 'remove'
+            ? 'It can no longer credit standing. What it already credited stays.'
+            : 'It can now credit standing for any recipient.'
+        }
+        failTitle={action?.kind === 'remove' ? 'Writer not removed' : 'Writer not added'}
+        onRetry={action ? () => void run(action.kind) : undefined}
+      />
+    </div>
   );
 }

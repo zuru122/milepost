@@ -1,6 +1,8 @@
-import { useEffect, type ReactNode } from 'react';
-import { explain, isFailure, type ContractName, type Explained } from '../../lib/errors';
-import { useAnnouncer } from '../../context/useAnnouncer';
+import { useMemo, type ReactNode } from 'react';
+import { RefreshCw, TriangleAlert } from 'lucide-react';
+import { explain, formatErrorDetails, isFailure, type ContractName, type Explained } from '../../lib/errors';
+import { useAnnounceTransaction } from '../../hooks/useAnnounceTransaction';
+import { CopyButton } from '../ui/CopyButton';
 import './AsyncStates.css';
 
 /**
@@ -44,17 +46,13 @@ export function PendingPulse({ label = 'Working…' }: { label?: string }) {
 }
 
 /**
- * The full pending treatment for a write: pulse plus a title and an optional
- * note. `role="status"` announces it without stealing focus.
+ * The full pending treatment for a write: a turning ring, a title and an
+ * optional note. `role="status"` announces it without stealing focus.
  */
 export function PendingState({ title, note, live = true }: { title: string; note?: string; live?: boolean }) {
   return (
     <div className="state-pending" role={live ? 'status' : undefined} aria-live={live ? 'polite' : undefined}>
-      <span aria-hidden="true" className="pending-pulse__squares">
-        {[0, 1, 2, 3].map((i) => (
-          <span key={i} className="pending-pulse__square" style={{ animationDelay: `${i * 0.15}s` }} />
-        ))}
-      </span>
+      <span aria-hidden="true" className="state-ring state-ring--pending" />
       <p className="state-pending__title">{title}</p>
       {note && <p className="state-pending__note">{note}</p>}
     </div>
@@ -119,16 +117,23 @@ export function Empty({
 }: {
   title: string;
   description?: string;
-  /** Decorative; hidden from assistive technology. */
+  /** Decorative; hidden from assistive technology. Defaults to three squares. */
   icon?: ReactNode;
   action?: ReactNode;
   onClearFilters?: () => void;
 }) {
   return (
     <div className="state-empty">
-      {icon && (
+      {icon ? (
         <span className="state-empty__icon" aria-hidden="true">
           {icon}
+        </span>
+      ) : (
+        // Two empty squares and one tinted: money that has not arrived yet.
+        <span className="state-empty__art" aria-hidden="true">
+          <i />
+          <i />
+          <i />
         </span>
       )}
       <p className="state-empty__title">{title}</p>
@@ -171,16 +176,34 @@ export function ErrorPanel({
       ? `Nothing was transferred · ${explained.contract} error ${explained.code}`
       : null;
 
+  // Stamped once per error: a route change alone must not restamp "Time" (or
+  // "Route") for an error that already happened, so only a new `explained`
+  // recomputes it.
+  const details = useMemo(
+    () => formatErrorDetails(explained, { route: '', time: new Date() }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- deliberately keyed on the error alone
+    [explained],
+  );
+
   return (
     <div className={`state-error state-error--${explained.kind}`} role={live ? 'alert' : undefined}>
-      <p className="state-error__message">{explained.message}</p>
+      <div className="state-error__head">
+        <p className="state-error__message">
+          <TriangleAlert aria-hidden="true" />
+          <span>{explained.message}</span>
+        </p>
+      </div>
       {explained.action && <p className="state-error__action">{explained.action}</p>}
       {technical && <p className="state-error__technical numeric">{technical}</p>}
-      {onRetry && (
-        <button type="button" className="state-error__retry" onClick={onRetry}>
-          Try again
-        </button>
-      )}
+      <div className="state-error__actions">
+        {onRetry && (
+          <button type="button" className="state-error__retry" onClick={onRetry}>
+            <RefreshCw aria-hidden="true" />
+            Try again
+          </button>
+        )}
+        <CopyButton value={details} label="Copy error details" showLabel />
+      </div>
     </div>
   );
 }
@@ -296,6 +319,7 @@ export function TransactionOutcome({
   pendingNote,
   onDismiss,
   onRetry,
+  slow = false,
 }: {
   phase: string;
   error: Explained | null;
@@ -306,22 +330,24 @@ export function TransactionOutcome({
   onDismiss?: () => void;
   /** Offer only where sending the same transaction again makes sense. */
   onRetry?: () => void;
+  slow?: boolean;
 }) {
-  const announce = useAnnouncer();
   const pending = phase === 'building' || phase === 'signing' || phase === 'submitting';
   const pendingText = pendingTitle ?? 'Waiting for the network…';
 
   // Announced once per transition through the one shared region, so the
   // inline states below stay visual and nothing is read out twice.
-  useEffect(() => {
-    if (error) announce(error.message, isFailure(error) ? 'alert' : 'status');
-    else if (pending) announce(pendingText);
-    else if (phase === 'success') announce(successTitle);
-  }, [announce, error, pending, pendingText, phase, successTitle]);
+  useAnnounceTransaction({ phase, error, pending: pendingText, success: successTitle });
 
   if (error) return <ErrorPanel explained={error} onRetry={onRetry} live={false} />;
   if (pending) {
-    return <PendingState title={pendingText} note={pendingNote ?? 'Usually a few seconds.'} live={false} />;
+    return (
+      <PendingState
+        title={slow ? 'Still waiting for confirmation' : pendingText}
+        note={slow ? 'Do not send again. The outcome is not known yet.' : pendingNote ?? 'Usually a few seconds.'}
+        live={false}
+      />
+    );
   }
   if (phase === 'success') {
     return <Success title={successTitle} description={successDescription} onDismiss={onDismiss} live={false} />;

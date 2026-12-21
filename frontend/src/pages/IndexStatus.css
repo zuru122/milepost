@@ -1,0 +1,85 @@
+/* /status: freshness notice, four tiles, then unhandled events beside the explainer. */
+.index-status {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+}
+
+.index-status .ui-page-head {
+  margin-bottom: 0;
+}
+
+.index-status__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 22rem);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+.index-status__panel,
+.index-status__aside {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-5);
+  border-radius: var(--radius-md);
+}
+
+.index-status__panel {
+  background: var(--bg-raised);
+}
+
+.index-status__aside {
+  background: var(--bg-sunken);
+  font-size: var(--text-sm);
+}
+
+.index-status__panel h2,
+.index-status__aside h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-display);
+  letter-spacing: var(--tracking-tight);
+}
+
+.index-status__intro {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  color: var(--ink-muted);
+}
+
+.index-status__aside ul {
+  margin: 0;
+  padding-left: var(--space-5);
+  line-height: var(--leading-body);
+  color: var(--ink-muted);
+}
+
+.index-status__aside li + li {
+  margin-top: var(--space-1);
+}
+
+.index-status__aside b {
+  color: var(--ink);
+}
+
+.index-status__aside a {
+  font-weight: var(--weight-semibold);
+}
+
+.index-status__meta {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 860px) {
+  .index-status__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

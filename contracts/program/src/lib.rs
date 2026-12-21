@@ -72,7 +72,8 @@
 //! ## Pause and deadlines: the clock keeps running
 //!
 //! Pausing halts the forward money-path (`contribute`, `apply`, `review`,
-//! `finalize`, `spend`, `release`) but **does not pause the ledger clock**.
+//! `finalize`, `spend`, `release`, `release_batch`) but **does not pause the
+//! ledger clock**.
 //! The programme deadlines (`apply_deadline`, `review_deadline`,
 //! `release_deadline`, `sweep_deadline`) are absolute wall-clock timestamps and
 //! continue to tick down during a pause.
@@ -214,6 +215,15 @@ pub const MAX_QUORUM: u32 = 16;
 pub const MAX_FEE_BPS: u32 = 1_000;
 /// Maximum number of payees in a single batch operation.
 pub const MAX_PAYEE_BATCH: u32 = 50;
+/// Maximum number of tranches released in a single `release_batch` call.
+///
+/// Lower than [`MAX_PAYEE_BATCH`] because each released tranche publishes two
+/// events (`Released`, which carries the whole award, and the standing credit),
+/// and a transaction may carry only 16,384 bytes of events. Fifty tranches
+/// measured 62,588 bytes, nearly four times the limit, so a batch that size
+/// could never be submitted. See `release_batch_worst_case_stays_within_network_limits`,
+/// which holds this value to 80% of every network limit.
+pub const MAX_RELEASE_BATCH: u32 = 10;
 const BPS_DENOMINATOR: i128 = 10_000;
 
 #[contracterror]
@@ -283,6 +293,9 @@ pub enum Error {
     SchemaNotFound = 41,
     /// The release deadline has been extended.
     ReleaseDeadlineExtended = 42,
+    /// An `Open` award named a payee other than the recipient, which would pay an
+    /// address the programme never verified.
+    OpenPayeeNotRecipient = 43,
 }
 
 /// Where a tranche is paid, in descending order of how hard the restriction is
@@ -306,6 +319,9 @@ pub enum Mode {
     /// correctly; a misconfigured wallet quietly downgrades to no restriction at
     /// all. Here there is no wallet to misconfigure — funds cannot reach anyone
     /// unverified because they never leave escrow until they do.
+    ///
+    /// The award's payee carries no destination in this mode: the escrow is the
+    /// recipient's, and every address they can reach is one the creator verified.
     Allocated,
     /// Paid into the recipient's smart wallet, where a policy signer limits
     /// onward spending to verified destinations.
@@ -318,6 +334,11 @@ pub enum Mode {
     /// which bounds a misconfiguration to one tranche rather than the award.
     Restricted,
     /// Paid to the recipient with no restriction.
+    ///
+    /// The one mode where nothing enforces the destination, which is why
+    /// `finalize` pins it: an `Open` award must name the recipient, so it cannot
+    /// be used to pay an address the programme never verified. `release` transfers
+    /// straight to the recipient and the award is spent at that point.
     Open,
 }
 
@@ -413,13 +434,15 @@ pub struct Released {
     pub award: Award,
 }
 
+/// Event emitted once per successful `release_batch`, alongside the `Released`
+/// event it emits for each tranche released.
 #[contractevent(topics = ["released_batch"])]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReleasedBatch {
     #[topic]
     pub recipient: Address,
-    #[topic]
-    pub uid: BytesN<32>,
+    pub tranches: u32,
+    pub amount: i128,
 }
 
 /// Event emitted when the release deadline is extended.
@@ -727,6 +750,7 @@ impl Programme {
             &Key::Contributed,
             &total.checked_add(amount).ok_or(Error::Overflow)?,
         );
+        Self::bump_instance(&env);
 
         Contributed { donor, amount }.publish(&env);
         Ok(())
@@ -907,8 +931,10 @@ impl Programme {
     /// call: the outcome is already determined by the votes, and requiring a
     /// privileged party to trigger it would let them strand an applicant.
     ///
-    /// `payee` is where tranches are paid. In [`Mode::Direct`] that is a verified
-    /// institution rather than the recipient.
+    /// `payee` is where tranches are paid, and what it has to be depends on the
+    /// mode: a verified institution in [`Mode::Direct`], and the recipient in
+    /// every other mode. That check lives here, where the mode is chosen, so a
+    /// mode cannot be introduced that pays somewhere the creator never agreed to.
     ///
     /// When the programme is oversubscribed, being permissionless means calling
     /// order decides who is funded — see "Oversubscription" in the module docs
@@ -960,10 +986,32 @@ impl Programme {
             return Err(Error::BelowMinimumAward);
         }
 
-        // A Direct award names its payee now and pays them without further
-        // consent, so the payee has to be one this programme stands behind.
-        if mode == Mode::Direct && !env.storage().persistent().has(&Key::Payee(payee.clone())) {
-            return Err(Error::PayeeNotVerified);
+        // Every mode says where a tranche goes, and each one is checked here
+        // rather than assumed later:
+        //
+        // - Direct pays the named payee without the recipient's consent, so it
+        //   has to be one this programme stands behind.
+        // - Open exists to pay the recipient, so it names the recipient. Letting
+        //   it name anyone else would be Direct without the check above — the
+        //   one way to pay an address the programme never verified.
+        // - Allocated never pays the payee: the tranche is escrowed to the
+        //   recipient, who directs it to a verified payee later, so the payee
+        //   slot carries no destination.
+        // - Restricted pays the payee, but that is the recipient's wallet rather
+        //   than the recipient, and `pay_out` checks the policy is installed
+        //   there on every release.
+        match mode {
+            Mode::Direct => {
+                if !env.storage().persistent().has(&Key::Payee(payee.clone())) {
+                    return Err(Error::PayeeNotVerified);
+                }
+            }
+            Mode::Open => {
+                if payee != applicant {
+                    return Err(Error::OpenPayeeNotRecipient);
+                }
+            }
+            Mode::Allocated | Mode::Restricted => {}
         }
 
         let granted_so_far: i128 = env.storage().instance().get(&Key::Granted).unwrap_or(0);
@@ -978,6 +1026,7 @@ impl Programme {
             .persistent()
             .extend_ttl(&key, BUMP_THRESHOLD, BUMP_LEDGERS);
         env.storage().instance().set(&Key::Granted, &committed);
+        Self::bump_instance(&env);
 
         let award = Award {
             recipient: applicant.clone(),
@@ -1316,40 +1365,9 @@ impl Programme {
             &Key::Released,
             &released.checked_add(amount).ok_or(Error::Overflow)?,
         );
+        Self::bump_instance(&env);
 
-        match award.mode {
-            // Stays in escrow for the recipient to direct via `spend`.
-            Mode::Allocated => {
-                let key = Key::Allocation(recipient.clone());
-                let allocation: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-                let allocation = allocation.checked_add(amount).ok_or(Error::Overflow)?;
-                env.storage().persistent().set(&key, &allocation);
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&key, BUMP_THRESHOLD, BUMP_LEDGERS);
-
-                AllocationChanged {
-                    recipient: recipient.clone(),
-                    allocation,
-                }
-                .publish(&env);
-            }
-            mode => {
-                // A `Restricted` award paid into a wallet with no policy
-                // installed is an unrestricted payment wearing the wrong label.
-                // Checking per tranche bounds a misconfiguration to one release.
-                if mode == Mode::Restricted
-                    && !PolicyClient::new(&env, &config.policy).is_installed(&award.payee)
-                {
-                    return Err(Error::PolicyNotInstalled);
-                }
-                token::Client::new(&env, &config.token).transfer(
-                    &env.current_contract_address(),
-                    &award.payee,
-                    &amount,
-                );
-            }
-        }
+        Self::pay_out(&env, &config, &award, amount)?;
 
         // Credit standing last: the attestation is the proof the milestone was
         // met, and that is what a track record should describe.
@@ -1372,11 +1390,74 @@ impl Programme {
         Ok(amount)
     }
 
+    /// Config and the running totals live in instance storage and share its
+    /// TTL. Every write to them bumps it (docs/ttl-strategy.md).
+    fn bump_instance(env: &Env) {
+        env.storage()
+            .instance()
+            .extend_ttl(BUMP_THRESHOLD, BUMP_LEDGERS);
+    }
+
+    /// Put one released tranche where its mode says it goes.
+    ///
+    /// Every mode is handled explicitly, so a new mode has to be matched here
+    /// rather than falling through to "pay the payee" by default.
+    fn pay_out(
+        env: &Env,
+        config: &ProgrammeConfig,
+        award: &Award,
+        amount: i128,
+    ) -> Result<(), Error> {
+        match award.mode {
+            // Stays in escrow for the recipient to direct via `spend`.
+            Mode::Allocated => {
+                let key = Key::Allocation(award.recipient.clone());
+                let allocation: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+                let allocation = allocation.checked_add(amount).ok_or(Error::Overflow)?;
+                env.storage().persistent().set(&key, &allocation);
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, BUMP_THRESHOLD, BUMP_LEDGERS);
+
+                AllocationChanged {
+                    recipient: award.recipient.clone(),
+                    allocation,
+                }
+                .publish(env);
+            }
+            // Paid into the recipient's smart wallet, where a policy signer limits
+            // onward spending. A `Restricted` award paid into a wallet with no
+            // policy installed is an unrestricted payment wearing the wrong
+            // label. Checking per tranche bounds a misconfiguration to one
+            // release.
+            Mode::Restricted => {
+                if !PolicyClient::new(env, &config.policy).is_installed(&award.payee) {
+                    return Err(Error::PolicyNotInstalled);
+                }
+                Self::transfer(env, config, &award.payee, amount);
+            }
+            // Paid straight to the payee the creator verified at finalize.
+            Mode::Direct => Self::transfer(env, config, &award.payee, amount),
+            // Paid straight to the recipient, whose address finalize pinned as
+            // the payee.
+            Mode::Open => Self::transfer(env, config, &award.payee, amount),
+        }
+        Ok(())
+    }
+
+    fn transfer(env: &Env, config: &ProgrammeConfig, to: &Address, amount: i128) {
+        token::Client::new(env, &config.token).transfer(
+            &env.current_contract_address(),
+            to,
+            &amount,
+        );
+    }
+
     /// Batch release multiple tranches in one transaction.
     ///
     /// Takes a bounded vector of attestation uids, verifying each independently
-    /// as the single-proof path does. The batch is bounded by MAX_PAYEE_BATCH
-    /// (reused from payee batching). Each proof must still be verified independently
+    /// as the single-proof path does. The batch is bounded by MAX_RELEASE_BATCH,
+    /// the largest batch whose events fit the network's per-transaction limit. Each proof must still be verified independently
     /// — batching must not weaken any check.
     ///
     /// Partial failure behaviour: if any proof fails verification or is already spent,
@@ -1388,7 +1469,10 @@ impl Programme {
         uids: Vec<BytesN<32>>,
         attester: Address,
     ) -> Result<i128, Error> {
-        if uids.len() > MAX_PAYEE_BATCH {
+        // First, as in `release`: a paused programme refuses the call before
+        // anything else is looked at, whatever else is wrong with it.
+        Self::require_not_paused(&env)?;
+        if uids.len() > MAX_RELEASE_BATCH {
             return Err(Error::BatchTooLarge);
         }
         if uids.is_empty() {
@@ -1410,6 +1494,13 @@ impl Programme {
         {
             return Err(Error::NotAuthorized);
         }
+        // Same as `release`: the verifier is read on every release, so keep it
+        // resolvable for the programme's life.
+        env.storage().persistent().extend_ttl(
+            &Key::Verifier(attester.clone()),
+            BUMP_THRESHOLD,
+            BUMP_LEDGERS,
+        );
 
         let award_key = Key::Award(recipient.clone());
         let mut award: Award = env
@@ -1421,7 +1512,10 @@ impl Programme {
             return Err(Error::AwardFullyReleased);
         }
 
-        let tranche_amount = if award.tranches > 0 {
+        // `!= 0` rather than `> 0`: the same test for a u32, but `> 0` gives
+        // cargo-mutants an equivalent `>= 0` mutant (the check above already
+        // refuses an award with no tranches) that no test could catch.
+        let tranche_amount = if award.tranches != 0 {
             award.granted / award.tranches as i128
         } else {
             0
@@ -1468,36 +1562,11 @@ impl Programme {
                 &Key::Released,
                 &released.checked_add(amount).ok_or(Error::Overflow)?,
             );
+            Self::bump_instance(&env);
 
             total_released += amount;
 
-            match award.mode {
-                // Stays in escrow for the recipient to direct via `spend`.
-                Mode::Allocated => {
-                    let key = Key::Allocation(recipient.clone());
-                    let allocation: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-                    let allocation = allocation.checked_add(amount).ok_or(Error::Overflow)?;
-                    env.storage().persistent().set(&key, &allocation);
-                    env.storage()
-                        .persistent()
-                        .extend_ttl(&key, BUMP_THRESHOLD, BUMP_LEDGERS);
-                }
-                mode => {
-                    // A `Restricted` award paid into a wallet with no policy
-                    // installed is an unrestricted payment wearing the wrong label.
-                    // Checking per tranche bounds a misconfiguration to one release.
-                    if mode == Mode::Restricted
-                        && !PolicyClient::new(&env, &config.policy).is_installed(&award.payee)
-                    {
-                        return Err(Error::PolicyNotInstalled);
-                    }
-                    token::Client::new(&env, &config.token).transfer(
-                        &env.current_contract_address(),
-                        &award.payee,
-                        &amount,
-                    );
-                }
-            }
+            Self::pay_out(&env, &config, &award, amount)?;
 
             // Credit standing for this tranche, like the single release path does.
             StandingClient::new(&env, &config.record).credit(
@@ -1507,19 +1576,26 @@ impl Programme {
                 &amount,
                 &uid,
             );
-        }
 
-        // Emit individual Release events for each tranche
-        for uid in uids.iter() {
+            // One `Released` per tranche, carrying that tranche's own amount and
+            // the award as it stood at that tranche, exactly as the single
+            // release path does.
             Released {
                 recipient: recipient.clone(),
                 payee: award.payee.clone(),
-                amount: 0, // TODO: track per-tranche amount
+                amount,
                 attestation: uid.clone(),
                 award: award.clone(),
             }
             .publish(&env);
         }
+
+        ReleasedBatch {
+            recipient,
+            tranches: uids.len(),
+            amount: total_released,
+        }
+        .publish(&env);
 
         Ok(total_released)
     }
@@ -1545,6 +1621,7 @@ impl Programme {
             / BPS_DENOMINATOR;
 
         env.storage().instance().set(&Key::FeeSwept, &true);
+        Self::bump_instance(&env);
         if fee > 0 {
             token::Client::new(&env, &config.token).transfer(
                 &env.current_contract_address(),
@@ -1651,6 +1728,7 @@ impl Programme {
             &Key::RefundedTotal,
             &refunded_total.checked_add(amount).ok_or(Error::Overflow)?,
         );
+        Self::bump_instance(env);
 
         token::Client::new(env, &config.token).transfer(
             &env.current_contract_address(),
@@ -1705,6 +1783,7 @@ impl Programme {
             &Key::SweptTotal,
             &swept_total.checked_add(remaining).ok_or(Error::Overflow)?,
         );
+        Self::bump_instance(&env);
 
         UnclaimedSwept { amount: remaining }.publish(&env);
         Ok(remaining)
@@ -1734,6 +1813,7 @@ impl Programme {
         }
 
         env.storage().instance().set(&Key::Cancelled, &true);
+        Self::bump_instance(&env);
         ProgrammeCancelled {
             at: env.ledger().timestamp(),
         }
@@ -1777,6 +1857,7 @@ impl Programme {
         updated_config.release_deadline = new_release_deadline;
         updated_config.sweep_deadline = new_sweep_deadline;
         env.storage().instance().set(&key, &updated_config);
+        Self::bump_instance(&env);
 
         DeadlineExtended {
             old_release_deadline,
@@ -1829,7 +1910,7 @@ impl Programme {
     /// Emergency pause: temporarily halt money-forward operations while leaving
     /// refund and sweep paths open so donors are never trapped.
     ///
-    /// Covers: contribute, apply, review, finalize, spend, release.
+    /// Covers: contribute, apply, review, finalize, spend, release, release_batch.
     /// Does NOT cover: refund, refund_partial, sweep_fee, sweep_unclaimed
     /// (donors must always be able to reclaim their money, even during an emergency).
     ///
@@ -1852,6 +1933,7 @@ impl Programme {
         }
 
         env.storage().instance().set(&Key::Paused, &true);
+        Self::bump_instance(&env);
         Paused { by: config.creator }.publish(&env);
         Ok(())
     }
@@ -1870,6 +1952,7 @@ impl Programme {
         }
 
         env.storage().instance().remove(&Key::Paused);
+        Self::bump_instance(&env);
         Unpaused { by: config.creator }.publish(&env);
         Ok(())
     }
@@ -1919,6 +2002,16 @@ impl Programme {
             .persistent()
             .get(&Key::Application(applicant))
             .ok_or(Error::ApplicationNotFound)
+    }
+
+    /// The amount this reviewer currently has recorded for this applicant.
+    ///
+    /// Applications keep amounts sorted for award calculation, not reviewer
+    /// identities, so this is the authoritative read for a reviewer's own vote.
+    pub fn get_vote(env: Env, applicant: Address, reviewer: Address) -> Option<i128> {
+        env.storage()
+            .persistent()
+            .get(&Key::Voted(applicant, reviewer))
     }
 
     pub fn get_award(env: Env, recipient: Address) -> Result<Award, Error> {

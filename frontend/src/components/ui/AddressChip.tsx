@@ -1,7 +1,8 @@
-import { ShieldAlert, ShieldCheck } from 'lucide-react';
-import { truncateAddress } from '../../lib/format';
+import { ExternalLink, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { addressExplorerUrl, truncateAddress } from '../../lib/format';
 import { registryVerificationCopy } from '../../lib/registryVerification';
 import { CopyButton } from './CopyButton';
+import { NewTabLink } from './NewTabLink';
 
 /**
  * Displays a Stellar address (or any long identifier) in truncated form with
@@ -26,9 +27,21 @@ export interface AddressChipProps {
    * caller's job; this only renders what it is told.
    */
   verified?: boolean;
+  /** Whether to render an external link to the Stellar Expert explorer. */
+  showExplorerLink?: boolean;
+  /** Network name for explorer link (default: the app's network). */
+  network?: string;
 }
 
-export function AddressChip({ address, lead, tail, copyLabel = 'Copy address', verified }: AddressChipProps) {
+export function AddressChip({
+  address,
+  lead,
+  tail,
+  copyLabel = 'Copy address',
+  verified,
+  showExplorerLink,
+  network,
+}: AddressChipProps) {
   const display = truncateAddress(address, lead, tail);
   const verification = verified === undefined ? null : registryVerificationCopy(verified);
 
@@ -42,6 +55,17 @@ export function AddressChip({ address, lead, tail, copyLabel = 'Copy address', v
         </span>
       )}
       <CopyButton value={address} label={copyLabel} />
+      {showExplorerLink && (
+        <NewTabLink
+          href={addressExplorerUrl(address, network)}
+          className="address-chip__explorer"
+          aria-label={`View ${address.startsWith('C') ? 'contract' : 'account'} on Stellar Expert`}
+          title="View on Stellar Expert"
+        >
+          <ExternalLink size={14} aria-hidden="true" />
+        </NewTabLink>
+      )}
     </span>
   );
 }
+

@@ -1,23 +1,25 @@
 import type { FC } from 'react';
 import { Link } from 'react-router-dom';
+import { ModePill } from '../ui';
+import { formatAmount } from '../../lib/amount';
 import './TermsTab.css';
 
 /** The four payment modes, as `Mode` documents them in the program contract. */
 const MODES = [
   {
-    mode: 'Direct',
-    description:
-      'Paid straight to a verified payee chosen at award time, such as a school, clinic or supplier. The recipient never holds the money.',
-  },
-  {
     mode: 'Allocated',
     description:
-      'Held in escrow. The recipient chooses which verified payee receives it, and when. This depends on nothing outside the contract.',
+      'Held in escrow, locked inside the programme. The recipient chooses which verified payee receives it, and when. This depends on nothing outside the contract.',
+  },
+  {
+    mode: 'Direct',
+    description:
+      'Paid straight to a verified destination, called a payee, chosen when the award is finalized. The recipient never holds the money.',
   },
   {
     mode: 'Restricted',
     description:
-      "Paid into the recipient's smart wallet, where a policy signer limits spending to verified destinations. Only as strong as that wallet's configuration.",
+      "Paid into the recipient's smart wallet, where a spending rule in the wallet (a policy signer) limits transfers to verified destinations. Only as strong as that wallet's configuration.",
   },
   { mode: 'Open', description: 'Paid to the recipient with no restriction.' },
 ];
@@ -26,32 +28,51 @@ export interface TermsTabProps {
   programmeId: string;
   quorum?: number;
   asset?: string;
+  /** Minimum award in stroops. Zero or undefined means no minimum. */
+  minimumAward?: bigint;
 }
 
 export const TermsTab: FC<TermsTabProps> = ({
   programmeId,
   quorum = 1,
   asset = 'USDC',
+  minimumAward,
 }) => {
   const cappedQuorum = Math.min(Math.max(1, quorum), 16);
+
+  const minimumAwardValue = minimumAward ?? 0n;
+  const minimumAwardDisplay =
+    minimumAwardValue === 0n
+      ? 'No minimum'
+      : formatAmount(minimumAwardValue, { asset });
 
   const terms = [
     { k: 'Asset', v: asset },
     {
+      k: 'Minimum award',
+      v: minimumAwardDisplay,
+      explanation:
+        minimumAwardValue === 0n
+          ? undefined
+          : 'Awards below this amount cannot be finalised.',
+    },
+    {
       k: 'Payment mode',
       v: 'Chosen per award',
       explanation:
-        'A programme does not have one mode. Each award is given its own when it is finalized, which decides where its released money goes.',
+        'A payment mode is the rule for where released money may go. Each award gets its own mode when it is finalized.',
     },
     {
-      k: 'Reviewer quorum',
+      k: 'Reviewer votes needed',
       v: `${cappedQuorum} ${cappedQuorum === 1 ? 'vote' : 'votes'} (max 16)`,
+      explanation:
+        'Quorum means the minimum number of reviewer votes needed before an award can be finalized.',
     },
     {
       k: 'Award rule',
-      v: 'Median of reviewer votes',
+      v: 'Middle vote once the quorum is in',
       explanation:
-        'The award is the median of reviewer votes. Once quorum (capped at 16) is met, submitted amounts are sorted and the middle value is selected to protect against outlier votes.',
+        'The votes are kept sorted from lowest, and the award is the middle of the first quorum of them: the lower middle for an even quorum, never an average. One outlier can’t decide it, and votes beyond the quorum can only lower it.',
     },
     {
       k: 'Unpaid money',
@@ -61,7 +82,7 @@ export const TermsTab: FC<TermsTabProps> = ({
     },
   ];
 
-  const keepaliveUrl = `/admin/standing?programme=${encodeURIComponent(programmeId)}`;
+  const keepaliveUrl = `/keepalive?programme=${encodeURIComponent(programmeId)}`;
 
   return (
     <div
@@ -70,25 +91,26 @@ export const TermsTab: FC<TermsTabProps> = ({
       id="panel-terms"
       aria-labelledby="tab-terms"
     >
-      <div className="terms-tab__list">
+      <dl className="terms-tab__list">
         {terms.map((item) => (
           <div key={item.k} className="terms-tab__row">
-            <div className="terms-tab__row-header">
-              <span className="terms-tab__key">{item.k}</span>
+            <dt className="terms-tab__key">{item.k}</dt>
+            <dd className="terms-tab__def">
               <span className="terms-tab__val">{item.v}</span>
-            </div>
-            {item.explanation && (
-              <p className="terms-tab__explanation">{item.explanation}</p>
-            )}
+              {item.explanation && (
+                <span className="terms-tab__explanation">{item.explanation}</span>
+              )}
+            </dd>
           </div>
         ))}
-      </div>
+      </dl>
 
+      <h3 className="terms-tab__modes-title">The payment modes, strongest guarantee first</h3>
       <dl className="terms-tab__mode-card">
         {MODES.map((item) => (
           <div key={item.mode}>
             <dt>
-              <strong>{item.mode}</strong>
+              <ModePill mode={item.mode} />
             </dt>
             <dd>{item.description}</dd>
           </div>

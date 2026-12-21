@@ -1,0 +1,113 @@
+.standing-writers {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.standing-writers__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 24rem);
+  gap: var(--space-6);
+  align-items: start;
+}
+
+.standing-writers__panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-5);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+
+.standing-writers__panel--sunk {
+  background: var(--bg-sunken);
+}
+
+.standing-writers__panel--sunk .ui-field__control {
+  background: var(--bg-raised);
+}
+
+.standing-writers__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.standing-writers h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-display);
+  letter-spacing: var(--tracking-tight);
+}
+
+.standing-writers__admin,
+.standing-writers__result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.standing-writers__tag {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-semibold);
+}
+
+.standing-writers__text {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+  color: var(--ink-muted);
+}
+
+.standing-writers__link {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.standing-writers__error {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--danger);
+}
+
+.standing-writers__forms {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-5);
+}
+
+.standing-writers__form {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+
+.standing-writers__form .ui-field {
+  align-self: stretch;
+}
+
+.standing-writers__form input,
+.standing-writers__panel--sunk input {
+  font-family: var(--font-numeric);
+}
+
+@media (max-width: 1080px) {
+  .standing-writers__grid,
+  .standing-writers__forms {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

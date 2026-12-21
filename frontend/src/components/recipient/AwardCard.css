@@ -1,0 +1,406 @@
+/* One award: head, then its tranches as numbered milepost signs on a dashed
+   road, then what the award's mode asks of the recipient. */
+.award-card {
+  padding: var(--space-6);
+  border-radius: var(--radius-band);
+  background: var(--bg-raised);
+  min-width: 0;
+}
+
+.award-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+
+.award-card__title-group {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.award-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.award-card__name {
+  margin: var(--space-3) 0 0;
+  font-family: var(--font-display);
+  font-size: var(--text-xl);
+  font-weight: var(--weight-display);
+  line-height: 1.15;
+  letter-spacing: var(--tracking-title);
+}
+
+.award-card__name a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.award-card__name a:hover {
+  color: var(--accent);
+}
+
+.award-card__mode-line {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.award-card__mode-line b {
+  color: var(--ink);
+  font-weight: var(--weight-medium);
+}
+
+.award-card__amount {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  text-align: right;
+}
+
+.award-card__amount b {
+  font-size: var(--text-figure);
+  font-weight: var(--weight-medium);
+  line-height: 1.1;
+  letter-spacing: var(--tracking-title);
+}
+
+.award-card__amount small {
+  font-size: var(--text-md);
+}
+
+.award-card__amount > span {
+  font-size: var(--text-caption);
+  color: var(--ink-muted);
+}
+
+/* The tranches, as signs along a dashed road. */
+.award-card__posts {
+  position: relative;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(var(--posts, 3), minmax(0, 1fr));
+  gap: var(--space-5) var(--space-4);
+  margin: var(--space-6) 0 0;
+  padding: 0;
+}
+
+.award-card__posts::before {
+  content: '';
+  position: absolute;
+  left: var(--space-5);
+  right: var(--space-5);
+  top: var(--space-5);
+  height: 3px;
+  background: repeating-linear-gradient(90deg, var(--line) 0 14px, transparent 14px 24px);
+}
+
+.award-post {
+  position: relative;
+  min-width: 0;
+}
+
+.award-post__sign {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+  color: var(--ink-muted);
+  font-size: 1.0625rem;
+  font-weight: var(--weight-semibold);
+}
+
+.award-post--released .award-post__sign {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.award-post--proven .award-post__sign {
+  background: var(--bg-raised);
+  box-shadow: inset 0 0 0 2.5px var(--accent);
+  color: var(--accent);
+}
+
+.award-post__title {
+  margin: var(--space-4) 0 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  font-weight: var(--weight-semibold);
+  line-height: 1.3;
+}
+
+.award-post__amount {
+  display: block;
+  /* design-system-guard: allow spacing */
+  margin-top: 2px;
+  font-size: var(--text-sm);
+}
+
+.award-post__note {
+  margin: var(--space-1-5) 0 0;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+/* Restricted: the honest warning, with the way to check. */
+.award-card__policy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-5);
+  margin-top: var(--space-6);
+  padding: var(--space-5);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+}
+
+.award-card__policy-text {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+.award-card__policy-text b {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: var(--weight-semibold);
+}
+
+.award-card__policy-text svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--warning-strong);
+}
+
+.award-card__policy-text p {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.award-card__policy .ui-button {
+  text-decoration: none;
+}
+
+/* The release sheet's body. */
+.award-card__release {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.award-card__proof-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.award-card__proof-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.award-card__proof-row .ui-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.award-card__release-intro {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.award-card__sample-note {
+  margin-top: var(--space-2);
+}
+
+.award-card__hash {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+@media (max-width: 600px) {
+  .award-card {
+    padding: var(--space-5) var(--space-4);
+  }
+
+  .award-card__amount {
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  /* The road turns downwards: one sign per row, the text beside it. */
+  .award-card__posts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .award-card__posts::before {
+    /* design-system-guard: allow spacing */
+    left: 23px;
+    right: auto;
+    top: var(--space-5);
+    bottom: var(--space-5);
+    width: 3px;
+    height: auto;
+    background: repeating-linear-gradient(180deg, var(--line) 0 10px, transparent 10px 18px);
+  }
+
+  .award-post {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr);
+    column-gap: var(--space-4);
+  }
+
+  .award-post__sign {
+    grid-row: 1 / span 5;
+  }
+
+  .award-post > :not(.award-post__sign) {
+    grid-column: 2;
+  }
+
+  .award-post__title {
+    margin-top: var(--space-1);
+  }
+
+  .award-post__actions {
+    justify-self: start;
+  }
+}
+
+.award-post__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.award-card__link input {
+  font-family: var(--font-numeric);
+  font-size: var(--text-xs);
+}
+
+.award-card__sheet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-3);
+}
+
+/* The award's own page: linkable, shareable, live from the chain. */
+.award-card__detail-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--tap-min);
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--accent);
+  text-decoration: none;
+  outline-offset: var(--focus-offset);
+}
+
+.award-card__detail-link:hover {
+  text-decoration: underline;
+}
+
+.award-card__detail-link:focus-visible {
+  outline: 2px solid var(--focus);
+  border-radius: var(--radius-sm);
+}
+
+/* "Release several at once", under the single release. */
+.award-card__batch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* Recent eligible attestations offered inside the release sheet. */
+.award-card__found {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--bg-sunken);
+}
+
+.award-card__found-label {
+  margin: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--ink);
+}
+
+.award-card__found-note {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--ink-muted);
+}
+
+.award-card__found-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.award-card__found-item {
+  width: 100%;
+  min-height: var(--tap-min);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.award-card__found-item:hover {
+  border-color: var(--accent);
+}
+
+.award-card__found-item[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.award-card__found-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: var(--focus-offset);
+}
+
+.award-card__found-uid {
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.award-card__found-attester {
+  font-size: var(--text-caption);
+  color: var(--ink-muted);
+}
